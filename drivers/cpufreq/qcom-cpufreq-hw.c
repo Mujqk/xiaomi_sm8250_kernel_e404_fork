@@ -452,7 +452,37 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 	return 0;
 }
 
+#ifdef CONFIG_BOARD_MUNCH
+/* Read the cached rows only. driver_data retains kHz even after DT filtering. */
+static ssize_t show_e404_lut(struct cpufreq_policy *policy, char *buf)
+{
+	const struct cpufreq_qcom *c = policy->driver_data;
+	unsigned int i;
+	size_t len = 0;
+
+	if (!c || !c->table)
+		return -ENODEV;
+
+	for (i = 0; i < c->lut_max_entries && len < PAGE_SIZE - 1; i++) {
+		const struct cpufreq_frequency_table *row = &c->table[i];
+
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "index=%u kHz=%u dt=%s boost=%u\n",
+				 i, row->driver_data,
+				 row->frequency == CPUFREQ_ENTRY_INVALID ?
+				 "filtered" : "pass",
+				 (unsigned int)!!(row->flags & CPUFREQ_BOOST_FREQ));
+	}
+
+	return len;
+}
+cpufreq_freq_attr_ro(e404_lut);
+#endif
+
 static struct freq_attr *qcom_cpufreq_hw_attr[] = {
+#ifdef CONFIG_BOARD_MUNCH
+	&e404_lut,
+#endif
 	&cpufreq_freq_attr_scaling_available_freqs,
 	&cpufreq_freq_attr_scaling_boost_freqs,
 	NULL
@@ -595,7 +625,7 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 	u32 vc;
 	u32 max_cc = 0;
 	unsigned long cpu;
-	int ret, of_len, max_index = -1, startup_index = -1;
+	int ret, of_len = 0, max_index = -1, startup_index = -1;
 	u32 *of_table = NULL;
 	char tbl_name[] = "qcom,cpufreq-table-##";
 	bool invalidate_freq;
@@ -666,6 +696,11 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 		dev_dbg(dev, "index=%d freq=%d, core_count %d\n",
 			i, c->table[i].frequency, core_count);
 
+#ifdef CONFIG_BOARD_MUNCH
+		dev_info(dev, "E404_LUT: cluster=%d index=%u kHz=%u uV=%u cores=%u dt=%s\n",
+			 domain_index, i, cur_freq, volt, core_count,
+			 of_find_freq(of_table, of_len, cur_freq) ? "pass" : "filtered");
+#endif
 		if (!of_find_freq(of_table, of_len, c->table[i].frequency)) {
 			c->table[i].frequency = CPUFREQ_ENTRY_INVALID;
 			cur_freq = CPUFREQ_ENTRY_INVALID;

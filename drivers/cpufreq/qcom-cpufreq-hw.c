@@ -80,7 +80,8 @@ struct skipped_freq {
 struct cpufreq_qcom {
 #ifdef CONFIG_BOARD_MUNCH
 	u32 ab_seq;
-	char ab_report[128];
+	u32 gold_stage;
+	char ab_report[192];
 #endif
 	struct cpufreq_frequency_table *table;
 	cpumask_t *opp_cpus;
@@ -564,8 +565,20 @@ static ssize_t show_e404_measured(struct cpufreq_policy *policy, char *buf)
 }
 cpufreq_freq_attr_ro(e404_measured);
 
-/* Root-triggered EPSS comparison. Row 18 is never a cpufreq OPP. */
-static u32 ab_sample(struct cpufreq_qcom *c)
+/* Manual Gold EPSS test only. Never publish the duplicate row as an OPP. */
+#define GOLD_STOCK 0x4004007eU
+#define GOLD_CHECK 0x4004007aU
+#define GOLD_TRIAL 0x40040080U
+
+static bool gold_allowed(struct cpufreq_policy *policy, struct cpufreq_qcom *c)
+{
+	unsigned long limit = READ_ONCE(c->dcvsh_freq_limit);
+
+	return policy->max >= 2419200 && (!limit || limit >= 2419200) &&
+		READ_ONCE(c->lmh_state) != LMH_POLLING;
+}
+
+static u32 gold_sample(struct cpufreq_qcom *c)
 {
 	void __iomem *ctr = c->reg_bases[REG_CYCLE_CNTR] +
 		CYCLE_CNTR_OFFSET(4, &c->related_cpus, accumulative_counter);
@@ -574,16 +587,16 @@ static u32 ab_sample(struct cpufreq_qcom *c)
 
 	first = readl(ctr);
 	start = ktime_get_ns();
-	usleep_range(5000, 5500);
+	udelay(250);
 	delta = readl(ctr) - first;
 	ns = ktime_get_ns() - start;
-	if (ns < 5000000 || ns > 20000000)
+	if (ns < 200000 || ns > 1000000)
 		return 0;
 	khz = div64_u64((u64)delta * 1000000, ns);
 	return khz <= 4000000 ? khz : 0;
 }
 
-static ssize_t show_e404_ab(struct cpufreq_policy *policy, char *buf)
+static ssize_t show_gold_test(struct cpufreq_policy *policy, char *buf)
 {
 	struct cpufreq_qcom *c = policy->driver_data;
 
@@ -593,80 +606,118 @@ static ssize_t show_e404_ab(struct cpufreq_policy *policy, char *buf)
 			 c->ab_report : "idle");
 }
 
-static bool ab_allowed(struct cpufreq_policy *policy, struct cpufreq_qcom *c)
-{
-	unsigned long limit = READ_ONCE(c->dcvsh_freq_limit);
-
-	return policy->max >= 2419200 && (!limit || limit >= 2419200) &&
-		READ_ONCE(c->lmh_state) != LMH_POLLING;
-}
-
-/* The core holds the policy write semaphore and CPU hotplug read lock.
- * Serialize only the short MMIO sequences with fast switch. Never undo
- * a newer governor request, even if it arrives during the B sample.
+/*
+ * CPUFreq holds the CPU hotplug read lock and policy write semaphore.
+ * Fast switches take skip_data.lock and supersede the temporary vote.
+ * A rejected MMIO write can cause an external abort before cleanup.
  */
-static ssize_t store_e404_ab(struct cpufreq_policy *policy,
-			     const char *buf, size_t count)
+static ssize_t store_gold_test(struct cpufreq_policy *policy,
+			       const char *buf, size_t count)
 {
 	struct cpufreq_qcom *c = policy->driver_data;
-	void __iomem *reg;
+	void __iomem *freq, *volt, *row, *reg;
 	unsigned long flags;
-	u32 i, seq, idx, seen, end, after, a, b;
-	bool valid;
+	bool trial = sysfs_streq(buf, "try2457");
+	bool ok;
+	u32 i, idx, seq, echo, restored, after;
+	u32 a = 0, b = 0, seen = 0, end = 0, last;
 
-	if (!sysfs_streq(buf, "run"))
+	if (!trial && !sysfs_streq(buf, "probe"))
 		return -EINVAL;
 	if (!c || policy->cpu != 4 || cpumask_first(&c->related_cpus) != 4 ||
-	    c->skip_data.skip || lut_row_size != 4 || lut_max_entries <= 18 ||
-	    c->lut_max_entries != 18 || c->table[17].frequency != 2419200)
+	    c->skip_data.skip || lut_row_size != 4 || lut_max_entries < 20 ||
+	    c->lut_max_entries != 18 || c->xo_rate != 19200000 ||
+	    c->table[17].frequency != 2419200 || c->table[16].frequency != 2342400)
 		return -ENODEV;
-	for (i = 17; i <= 18; i++) {
-		if (readl(c->reg_bases[REG_FREQ_LUT_TABLE] + 4 * i) != 0x4004007e ||
-		    readl(c->reg_bases[REG_VOLT_LUT_TABLE] + 4 * i) != 0x001103b8)
+	if (c->gold_stage != (trial ? 1 : 0))
+		return -EPERM;
+
+	freq = c->reg_bases[REG_FREQ_LUT_TABLE];
+	volt = c->reg_bases[REG_VOLT_LUT_TABLE];
+	reg = c->reg_bases[REG_PERF_STATE];
+	row = freq + 18 * 4;
+	if (readl(freq + 16 * 4) != GOLD_CHECK)
+		return -ENODEV;
+	for (i = 17; i <= 19; i++) {
+		if (readl(freq + i * 4) != GOLD_STOCK ||
+		    readl(volt + i * 4) != 0x001103b8)
 			return -ENODEV;
 	}
 
-	reg = c->reg_bases[REG_PERF_STATE];
+	preempt_disable();
 	spin_lock_irqsave(&c->skip_data.lock, flags);
 	seq = c->ab_seq;
 	idx = readl(reg);
-	valid = idx == 17 && ab_allowed(policy, c);
-	spin_unlock_irqrestore(&c->skip_data.lock, flags);
-	if (!valid)
+	if (idx > 17 || !gold_allowed(policy, c))
 		goto skip;
-
-	a = ab_sample(c);
-	spin_lock_irqsave(&c->skip_data.lock, flags);
-	idx = readl(reg);
-	if (idx != 17 || seq != c->ab_seq || !ab_allowed(policy, c) ||
-	    a < 2370000 || a > 2470000) {
+	if (trial) {
+		if (idx != 17)
+			goto skip;
 		spin_unlock_irqrestore(&c->skip_data.lock, flags);
-		goto skip;
+		a = gold_sample(c);
+		spin_lock_irqsave(&c->skip_data.lock, flags);
+		idx = readl(reg);
+		if (idx != 17 || seq != c->ab_seq || !gold_allowed(policy, c) ||
+		    a < 2400000 || a > 2435000)
+			goto skip;
 	}
-	writel(18, reg);
-	seen = readl(reg);
-	spin_unlock_irqrestore(&c->skip_data.lock, flags);
 
-	b = ab_sample(c);
-	spin_lock_irqsave(&c->skip_data.lock, flags);
-	end = readl(reg);
-	if (seq == c->ab_seq)
-		writel(17, reg);
+	if (readl(row) != GOLD_STOCK || readl(volt + 18 * 4) != 0x001103b8)
+		goto skip;
+	c->gold_stage = 2;
+	writel(trial ? GOLD_TRIAL : GOLD_CHECK, row);
+	echo = readl(row);
+	if (trial && echo == GOLD_TRIAL && gold_allowed(policy, c) &&
+	    readl(reg) == 17 && readl(freq + 17 * 4) == GOLD_STOCK &&
+	    readl(volt + 18 * 4) == 0x001103b8) {
+		writel(18, reg);
+		seen = readl(reg);
+		if (seen == 18) {
+			spin_unlock_irqrestore(&c->skip_data.lock, flags);
+			b = gold_sample(c);
+			spin_lock_irqsave(&c->skip_data.lock, flags);
+		}
+		end = readl(reg);
+		if (seq == c->ab_seq)
+			writel(17, reg);
+	}
 	after = readl(reg);
-	valid = seq == c->ab_seq && seen == 18 && end == 18 &&
-		after == 17 && b && ab_allowed(policy, c);
+	last = readl(row);
+	writel(GOLD_STOCK, row);
+	restored = readl(row);
+	ok = restored == GOLD_STOCK && after <= 17 &&
+		readl(freq + 17 * 4) == GOLD_STOCK &&
+		readl(freq + 19 * 4) == GOLD_STOCK &&
+		readl(volt + 18 * 4) == 0x001103b8;
+	if (trial)
+		ok = ok && last == GOLD_TRIAL && seq == c->ab_seq &&
+			seen == 18 && end == 18 &&
+			after == 17 && b && gold_allowed(policy, c);
 	spin_unlock_irqrestore(&c->skip_data.lock, flags);
+	preempt_enable();
 
-	scnprintf(c->ab_report, sizeof(c->ab_report),
-		  "valid=%d A_kHz=%u B_kHz=%u seen=%u end=%u after=%u",
-		  valid, a, b, seen, end, after);
+	if (!trial) {
+		if (ok && echo == GOLD_CHECK && last == GOLD_CHECK)
+			c->gold_stage = 1;
+		scnprintf(c->ab_report, sizeof(c->ab_report),
+			  "ready=%d echo=%08x last=%08x restored=%08x after=%u",
+			  c->gold_stage == 1, echo, last, restored, after);
+	} else {
+		scnprintf(c->ab_report, sizeof(c->ab_report),
+			  "valid=%d echo=%08x last=%08x restored=%08x after=%u "
+			  "A_kHz=%u B_kHz=%u seen=%u end=%u",
+			  ok, echo, last, restored, after, a, b, seen, end);
+	}
 	return count;
 skip:
+	spin_unlock_irqrestore(&c->skip_data.lock, flags);
+	preempt_enable();
 	scnprintf(c->ab_report, sizeof(c->ab_report),
 		  "skipped idx=%u max_kHz=%u", idx, policy->max);
 	return count;
 }
-static struct freq_attr e404_ab = __ATTR(e404_ab, 0600, show_e404_ab, store_e404_ab);
+static struct freq_attr e404_lut_test =
+	__ATTR(e404_lut_test, 0600, show_gold_test, store_gold_test);
 #endif
 
 static struct freq_attr *qcom_cpufreq_hw_attr[] = {
@@ -674,7 +725,7 @@ static struct freq_attr *qcom_cpufreq_hw_attr[] = {
 	&e404_lut,
 	&e404_lut_raw,
 	&e404_measured,
-	&e404_ab,
+	&e404_lut_test,
 #endif
 	&cpufreq_freq_attr_scaling_available_freqs,
 	&cpufreq_freq_attr_scaling_boost_freqs,

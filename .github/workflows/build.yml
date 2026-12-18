@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       kernel_branch:
-        description: "Use workflow from munch-lut-step1. Only the selected ref is built."
+        description: "Use workflow from munch-lut-step2. Only the selected ref is built."
         required: false
-        default: "munch-lut-step1"
+        default: "munch-lut-step2"
 
 permissions:
   contents: read
@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Require the diagnostic branch
-        run: test "$GITHUB_REF" = refs/heads/munch-lut-step1
+        run: test "$GITHUB_REF" = refs/heads/munch-lut-step2
 
       - uses: actions/checkout@v4
         with:
@@ -40,6 +40,25 @@ jobs:
           dirname "$cc_path" >> "$GITHUB_PATH"
           "$cc_path" --version
 
+      - name: Check out NoroiSU at the build_alpha revision
+        uses: actions/checkout@v4
+        with:
+          repository: re-noroi/KernelSU
+          ref: d697fc29ac3d57ea99fedabfe652dc5c09572442
+          path: kernel/KernelSU
+          persist-credentials: false
+
+      - name: Connect the pinned driver to Kbuild
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          test "$(git -C KernelSU rev-parse HEAD)" = d697fc29ac3d57ea99fedabfe652dc5c09572442
+          test -s KernelSU/kernel/Kconfig
+          grep -Fq '$(CONFIG_KSU)' drivers/Makefile
+          ln -s ../KernelSU/kernel drivers/kernelsu
+          sed -i '/^endmenu$/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          grep -qx 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
       - name: Compile POCO F4 standard kernel and verify log marker
         working-directory: kernel
         run: |
@@ -48,12 +67,15 @@ jobs:
           opts=(O=out CC=clang LLVM=1 LLVM_IAS=1 CLANG_TRIPLE=aarch64-linux-gnu-
                 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-)
           make "${opts[@]}" vendor/munch_defconfig
-          for sym in BOARD_MUNCH ARM_QCOM_CPUFREQ_HW PRINTK; do
+          for sym in BOARD_MUNCH ARM_QCOM_CPUFREQ_HW PRINTK KSU; do
             grep -qx "CONFIG_${sym}=y" out/.config
           done
           if grep -qx 'CONFIG_OPLUS_PORT=y' out/.config; then exit 1; fi
           make -j"$(nproc)" "${opts[@]}"
-          grep -aFq 'E404_LUT:' out/vmlinux
+          for marker in E404_LUT: e404_lut_raw e404_measured; do
+            grep -aFq "$marker" out/arch/arm64/boot/Image
+          done
+          test -s out/drivers/kernelsu/built-in.a
           for file in Image dtb dtbo.img; do test -s "out/arch/arm64/boot/$file"; done
 
       - name: Check out pinned installer
@@ -82,14 +104,14 @@ jobs:
           guard = """
           case "$(getprop ro.product.device)" in
             munch|munchin) ;;
-            *) abort "MUNCH LUT Step 1: device mismatch or unknown device" ;;
+            *) abort "MUNCH LUT Step 2: device mismatch or unknown device" ;;
           esac
           """
           p.write_text(text.replace("devicename=pipa\n", "devicename=munch\n")
                            .replace(anchor, anchor + "\n" + guard))
           PY
           bash -n anykernel.sh
-          zip -qr "../dist/E404-munch-LUT1-${GITHUB_SHA:0:10}.zip" META-INF tools MUNCH-Image MUNCH-dtb MUNCH-dtbo.img anykernel.sh
+          zip -qr "../dist/E404-munch-LUT2-${GITHUB_SHA:0:10}.zip" META-INF tools MUNCH-Image MUNCH-dtb MUNCH-dtbo.img anykernel.sh
           cd ../dist
           unzip -tq ./*.zip
           sha256sum ./*.zip > SHA256SUMS
@@ -97,6 +119,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: E404-munch-LUT1
+          name: E404-munch-LUT2
           path: dist/
           if-no-files-found: error

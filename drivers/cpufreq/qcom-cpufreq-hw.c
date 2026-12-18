@@ -4,6 +4,10 @@
  */
 
 #include <linux/cpufreq.h>
+#include <linux/delay.h>
+#include <linux/ktime.h>
+#include <linux/timekeeping.h>
+#include <linux/math64.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
@@ -477,11 +481,83 @@ static ssize_t show_e404_lut(struct cpufreq_policy *policy, char *buf)
 	return len;
 }
 cpufreq_freq_attr_ro(e404_lut);
+
+/* Read EPSS rows on demand. Never register the tail as selectable OPPs. */
+static ssize_t show_e404_lut_raw(struct cpufreq_policy *policy, char *buf)
+{
+	const struct cpufreq_qcom *c = policy->driver_data;
+	unsigned int i, count = min(lut_max_entries, LUT_MAX_ENTRIES);
+	size_t len = 0;
+
+	if (!c || !c->table || lut_row_size != sizeof(u32))
+		return -ENODEV;
+
+	for (i = 0; i < count && len < PAGE_SIZE - 1; i++) {
+		u32 off = i * sizeof(u32);
+		u32 f = readl_relaxed(c->reg_bases[REG_FREQ_LUT_TABLE] + off);
+		u32 v = readl_relaxed(c->reg_bases[REG_VOLT_LUT_TABLE] + off);
+		unsigned int khz = 0;
+		const char *state = "tail";
+
+		if (i < c->lut_max_entries)
+			state = c->table[i].frequency == CPUFREQ_ENTRY_INVALID ?
+				"filtered" : "pass";
+		else if (i == c->lut_max_entries)
+			state = "end";
+
+		if (f >> 30)
+			khz = c->xo_rate * (f & 0xff) / 1000;
+		else if (f || v || i < c->lut_max_entries)
+			khz = c->cpu_hw_rate / 1000;
+
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "i=%u %s kHz=%u uV=%u cores=%u f=%08x v=%08x\n",
+				 i, state, khz, (v & 0xfff) * 1000,
+				 (f >> 16) & 0xf, f, v);
+	}
+
+	return len;
+}
+cpufreq_freq_attr_ro(e404_lut_raw);
+
+/* Effective cycles per wall time, including any idle or throttled periods. */
+static ssize_t show_e404_measured(struct cpufreq_policy *policy, char *buf)
+{
+	const struct cpufreq_qcom *c = policy->driver_data;
+	unsigned int cpu = policy->cpu;
+	void __iomem *counter;
+	u32 first, delta;
+	u64 start, elapsed, khz;
+
+	if (!c || !cpumask_test_cpu(cpu, &c->related_cpus) || !cpu_online(cpu))
+		return -ENODEV;
+
+	counter = c->reg_bases[REG_CYCLE_CNTR] +
+		  CYCLE_CNTR_OFFSET(cpu, &c->related_cpus, accumulative_counter);
+	first = readl(counter);
+	start = ktime_get_ns();
+	usleep_range(10000, 11000);
+	delta = readl(counter) - first;
+	elapsed = ktime_get_ns() - start;
+	if (elapsed < 1000000 || elapsed > 100000000)
+		return -EAGAIN;
+
+	khz = div64_u64((u64)delta * 1000000, elapsed);
+	if (khz > 4000000)
+		return -EAGAIN;
+	return scnprintf(buf, PAGE_SIZE,
+			 "cpu=%u cycles=%u ns=%llu effective_kHz=%llu\n",
+			 cpu, delta, (unsigned long long)elapsed,
+			 (unsigned long long)khz);
+}
+cpufreq_freq_attr_ro(e404_measured);
 #endif
 
 static struct freq_attr *qcom_cpufreq_hw_attr[] = {
 #ifdef CONFIG_BOARD_MUNCH
 	&e404_lut,
+	&e404_lut_raw,
+	&e404_measured,
 #endif
 	&cpufreq_freq_attr_scaling_available_freqs,
 	&cpufreq_freq_attr_scaling_boost_freqs,

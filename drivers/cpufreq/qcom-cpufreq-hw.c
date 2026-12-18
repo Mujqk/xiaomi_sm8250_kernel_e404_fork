@@ -697,7 +697,7 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 			i, c->table[i].frequency, core_count);
 
 #ifdef CONFIG_BOARD_MUNCH
-		dev_info(dev, "E404_LUT: cluster=%d index=%u kHz=%u uV=%u cores=%u dt=%s\n",
+		pr_info("E404_LUT: cluster=%d index=%u kHz=%u uV=%u cores=%u dt=%s\n",
 			 domain_index, i, cur_freq, volt, core_count,
 			 of_find_freq(of_table, of_len, cur_freq) ? "pass" : "filtered");
 #endif

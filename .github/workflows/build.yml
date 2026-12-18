@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       kernel_branch:
-        description: "Use workflow from munch-lut-step2. Only the selected ref is built."
+        description: "Use workflow from munch-lut-step3. Only the selected ref is built."
         required: false
-        default: "munch-lut-step2"
+        default: "munch-lut-step3"
 
 permissions:
   contents: read
@@ -15,8 +15,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - name: Require the diagnostic branch
-        run: test "$GITHUB_REF" = refs/heads/munch-lut-step2
+      - name: Require the EPSS test branch
+        run: test "$GITHUB_REF" = refs/heads/munch-lut-step3
 
       - uses: actions/checkout@v4
         with:
@@ -72,7 +72,7 @@ jobs:
           done
           if grep -qx 'CONFIG_OPLUS_PORT=y' out/.config; then exit 1; fi
           make -j"$(nproc)" "${opts[@]}"
-          for marker in E404_LUT: e404_lut_raw e404_measured; do
+          for marker in E404_LUT: e404_lut_raw e404_measured e404_ab; do
             grep -aFq "$marker" out/arch/arm64/boot/Image
           done
           test -s out/drivers/kernelsu/built-in.a
@@ -104,14 +104,14 @@ jobs:
           guard = """
           case "$(getprop ro.product.device)" in
             munch|munchin) ;;
-            *) abort "MUNCH LUT Step 2: device mismatch or unknown device" ;;
+            *) abort "MUNCH LUT Step 3: device mismatch or unknown device" ;;
           esac
           """
           p.write_text(text.replace("devicename=pipa\n", "devicename=munch\n")
                            .replace(anchor, anchor + "\n" + guard))
           PY
           bash -n anykernel.sh
-          zip -qr "../dist/E404-munch-LUT2-${GITHUB_SHA:0:10}.zip" META-INF tools MUNCH-Image MUNCH-dtb MUNCH-dtbo.img anykernel.sh
+          zip -qr "../dist/E404-munch-LUT3-${GITHUB_SHA:0:10}.zip" META-INF tools MUNCH-Image MUNCH-dtb MUNCH-dtbo.img anykernel.sh
           cd ../dist
           unzip -tq ./*.zip
           sha256sum ./*.zip > SHA256SUMS
@@ -119,6 +119,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: E404-munch-LUT2
+          name: E404-munch-LUT3
           path: dist/
           if-no-files-found: error

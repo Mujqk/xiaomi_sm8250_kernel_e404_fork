@@ -220,4 +220,8 @@ unsigned int gmu_get_memtype_base(struct gmu_device *gmu,
 int gmu_prealloc_req(struct kgsl_device *device, struct gmu_block_header *blk);
 int gmu_cache_finalize(struct kgsl_device *device);
 
+#if defined(CONFIG_BOARD_MUNCH) && defined(CONFIG_E404_ATTRIBUTES)
+void munch_gmu_prepare_700(struct kgsl_device *device);
+#endif
+
 #endif /* __KGSL_GMU_H */

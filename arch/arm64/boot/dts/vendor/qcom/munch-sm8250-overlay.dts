@@ -40,3 +40,13 @@
 			<3187200>,
 			<3398400>;
 };
+
+/* KGSL selects this OPP only for the explicit GMU v1 test profile.
+ * Keep the same RPMh corner as the 683 MHz level.
+ */
+&gpu_opp_table_v2 {
+	opp-700000000 {
+		opp-hz = /bits/ 64 <700000000>;
+		opp-microvolt = <225>;
+	};
+};

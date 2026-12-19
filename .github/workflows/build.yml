@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       kernel_branch:
-        description: "Use workflow from munch-gmu-rev-test1. Only the selected ref is built."
+        description: "Use workflow from munch-gmu-700-test2. Only the selected ref is built."
         required: false
-        default: "munch-gmu-rev-test1"
+        default: "munch-gmu-700-test2"
 
 permissions:
   contents: read
@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Require the GMU test branch
-        run: test "$GITHUB_REF" = refs/heads/munch-gmu-rev-test1
+        run: test "$GITHUB_REF" = refs/heads/munch-gmu-700-test2
 
       - uses: actions/checkout@v4
         with:
@@ -73,7 +73,7 @@ jobs:
           done
           if grep -qx 'CONFIG_OPLUS_PORT=y' out/.config; then exit 1; fi
           make -j"$(nproc)" "${opts[@]}"
-          for marker in E404_GMU_ID: e404_gmu_id= E404_LUT: E404_PRIME: E404_PRIME_LUT_TEST: e404_lut_raw e404_measured e404_lut_test; do
+          for marker in E404_GPU700: E404_GMU_ID: e404_gmu_id= E404_LUT: E404_PRIME: E404_PRIME_LUT_TEST: e404_lut_raw e404_measured e404_lut_test; do
             echo "Checking Image for $marker"
             LC_ALL=C grep -aFq -- "$marker" out/arch/arm64/boot/Image
           done
@@ -109,7 +109,7 @@ jobs:
           guard = """
           case "$(getprop ro.product.device)" in
             munch|munchin) ;;
-            *) abort "MUNCH GMU ID Test 1: device mismatch or unknown device" ;;
+            *) abort "MUNCH GPU Test 2: device mismatch or unknown device" ;;
           esac
           """
           menu = 'select_option "DTB CPU Frequency" "EFFCPU" "Default"'
@@ -122,10 +122,10 @@ jobs:
           cmd = 'patch_cmdline "e404_args" "e404_args=$rom,$dtbo,$dtb,$batt"'
           assert text.count(manual) == text.count(cmd) == 1
           prompt = '''  if [ "$dtb_sel" = overclocked ]; then
-            ui_print "Experimental GMU ID may cause a boot loop. Keep boot and vendor_boot backups."
-            select_option "GPU revision at 683 MHz" "GMU-v1-test" "Native-v3"
-            if [ "$SELECT_RESULT" = GMU-v1-test ]; then
-              gmu_id=v1
+            ui_print "700 MHz may cause a boot loop. Keep boot and vendor_boot backups."
+            select_option "GPU profile" "700MHz-GMU-v1" "683MHz-Native"
+            if [ "$SELECT_RESULT" = 700MHz-GMU-v1 ]; then
+              gmu_id=v1_700
             fi
           fi'''
           text = text.replace(manual, manual + "\n" + prompt)
@@ -146,18 +146,18 @@ jobs:
               case "$1" in
                 "ROM/DTBO Type") SELECT_RESULT="$2" ;;
                 "DTB CPU Frequency") SELECT_RESULT="$profile" ;;
-                "GPU revision at 683 MHz") SELECT_RESULT="$choice" ;;
+                "GPU profile") SELECT_RESULT="$choice" ;;
                 *) return 1 ;;
               esac
             }
             devicename=munch
             oplus=0
             for profile in EFFCPU overclocked; do
-              for choice in GMU-v1-test Native-v3; do
+              for choice in 700MHz-GMU-v1 683MHz-Native; do
                 gmu_id=native
                 configure_manual
-                if [ "$profile:$choice" = overclocked:GMU-v1-test ]; then
-                  test "$gmu_id:$dtb" = v1:dtb_def
+                if [ "$profile:$choice" = overclocked:700MHz-GMU-v1 ]; then
+                  test "$gmu_id:$dtb" = v1_700:dtb_def
                 else
                   test "$gmu_id" = native
                 fi
@@ -168,7 +168,7 @@ jobs:
             configure_auto
             test "$gmu_id:$dtb" = native:dtb_def
           )
-          zip -qr "../dist/E404-munch-GMU-ID-683-Test1-${GITHUB_SHA:0:10}.zip" META-INF tools MUNCH-Image MUNCH-dtb MUNCH-dtbo.img anykernel.sh
+          zip -qr "../dist/E404-munch-GPU-700-Test2-${GITHUB_SHA:0:10}.zip" META-INF tools MUNCH-Image MUNCH-dtb MUNCH-dtbo.img anykernel.sh
           cd ../dist
           unzip -tq ./*.zip
           sha256sum ./*.zip > SHA256SUMS
@@ -176,6 +176,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: E404-munch-GMU-ID-683-Test1
+          name: E404-munch-GPU-700-Test2
           path: dist/
           if-no-files-found: error

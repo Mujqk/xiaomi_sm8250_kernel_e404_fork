@@ -15,6 +15,45 @@
 #include "adreno_a6xx.h"
 #include "kgsl_gmu.h"
 
+#if defined(CONFIG_BOARD_MUNCH) && defined(CONFIG_E404_ATTRIBUTES)
+#include <linux/e404_attributes.h>
+
+/* Opt in for one installed boot profile only. Never change KGSL's chip ID. */
+static bool munch_gmu_v1 __ro_after_init;
+
+static int __init munch_gmu_id_setup(char *arg)
+{
+	munch_gmu_v1 = arg && !strcmp(arg, "v1");
+	return 1;
+}
+__setup("e404_gmu_id=", munch_gmu_id_setup);
+
+static unsigned int munch_gmu_test_id(struct adreno_device *adreno_dev,
+		struct gmu_device *gmu, unsigned int native_id)
+{
+	/* The GMU stores the patch revision at bit 8 instead of bit 0. */
+	static const unsigned int expected[] = {
+		0, 150000000, 205000000, 330000000, 400000000,
+		510000000, 587000000, 683000000,
+	};
+	unsigned int id = native_id;
+	bool match = gmu->num_gpupwrlevels == ARRAY_SIZE(expected);
+	unsigned int i;
+
+	for (i = 0; match && i < ARRAY_SIZE(expected); i++)
+		match = gmu->gpu_freqs[i] == expected[i];
+
+	if (munch_gmu_v1 && !early_effcpu && match &&
+	    adreno_dev->chipid == 0x06050002 && native_id == 0x06050200)
+		id = 0x06050000;
+
+	pr_info_once("E404_GMU_ID: kgsl=%08x native=%08x sent=%08x request=%d effcpu=%d table_ok=%d\n",
+		     adreno_dev->chipid, native_id, id, munch_gmu_v1,
+		     early_effcpu, match);
+	return id;
+}
+#endif
+
 static const unsigned int a6xx_gmu_gx_registers[] = {
 	/* GMU GX */
 	0x1A800, 0x1A800, 0x1A810, 0x1A813, 0x1A816, 0x1A816, 0x1A818, 0x1A81B,
@@ -1112,6 +1151,9 @@ static int a6xx_gmu_fw_start(struct kgsl_device *device,
 	chipid = chipid | (ADRENO_CHIPID_MINOR(adreno_dev->chipid) << 12)
 			| (ADRENO_CHIPID_PATCH(adreno_dev->chipid) << 8);
 
+#if defined(CONFIG_BOARD_MUNCH) && defined(CONFIG_E404_ATTRIBUTES)
+	chipid = munch_gmu_test_id(adreno_dev, gmu, chipid);
+#endif
 	gmu_core_regwrite(device, A6XX_GMU_HFI_SFR_ADDR, chipid);
 
 	/* Log size is encoded in (number of 4K units - 1) */
@@ -1147,6 +1189,9 @@ static int a6xx_gmu_fw_start(struct kgsl_device *device,
 	ret = a6xx_gmu_hfi_start(device);
 	if (ret)
 		return ret;
+#if defined(CONFIG_BOARD_MUNCH) && defined(CONFIG_E404_ATTRIBUTES)
+	pr_info_once("E404_GMU_ID: hfi_started sent=%08x\n", chipid);
+#endif
 
 	/* Make sure the write to start HFI happens before sending a message */
 	wmb();

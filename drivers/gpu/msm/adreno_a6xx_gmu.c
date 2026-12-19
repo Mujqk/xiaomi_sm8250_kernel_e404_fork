@@ -17,16 +17,60 @@
 
 #if defined(CONFIG_BOARD_MUNCH) && defined(CONFIG_E404_ATTRIBUTES)
 #include <linux/e404_attributes.h>
+#include <linux/pm_opp.h>
 
 /* Opt in for one installed boot profile only. Never change KGSL's chip ID. */
 static bool munch_gmu_v1 __ro_after_init;
 
 static int __init munch_gmu_id_setup(char *arg)
 {
-	munch_gmu_v1 = arg && !strcmp(arg, "v1");
+	munch_gmu_v1 = arg && !strcmp(arg, "v1_700");
 	return 1;
 }
 __setup("e404_gmu_id=", munch_gmu_id_setup);
+
+static bool munch_corner_ok(struct device *dev, unsigned long hz)
+{
+	struct dev_pm_opp *opp;
+	unsigned long corner;
+
+	opp = dev_pm_opp_find_freq_exact(dev, hz, true);
+	if (IS_ERR(opp))
+		return false;
+	corner = dev_pm_opp_get_voltage(opp);
+	dev_pm_opp_put(opp);
+	return corner == 225;
+}
+
+/* Run before the GMU copies the KGSL levels and builds RPMh votes.
+ * Reuse index 0 so all bus, ACD, throttle and cooling indices stay put.
+ */
+void munch_gmu_prepare_700(struct kgsl_device *device)
+{
+	static const unsigned int stock[] = {
+		683000000, 587000000, 510000000, 400000000,
+		330000000, 205000000, 150000000, 0,
+	};
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	struct device *dev = &device->pdev->dev;
+	unsigned int i;
+	bool match = pwr->num_pwrlevels == ARRAY_SIZE(stock);
+	bool corners = false;
+
+	for (i = 0; match && i < ARRAY_SIZE(stock); i++)
+		match = pwr->pwrlevels[i].gpu_freq == stock[i];
+
+	if (munch_gmu_v1 && !early_effcpu && match &&
+	    ADRENO_DEVICE(device)->chipid == 0x06050002) {
+		corners = munch_corner_ok(dev, 683000000) &&
+			  munch_corner_ok(dev, 700000000);
+		if (corners)
+			pwr->pwrlevels[0].gpu_freq = 700000000;
+	}
+	pr_info("E404_GPU700: request=%d effcpu=%d stock_ok=%d corners_ok=%d top_Hz=%u\n",
+		munch_gmu_v1, early_effcpu, match, corners,
+		pwr->num_pwrlevels ? pwr->pwrlevels[0].gpu_freq : 0U);
+}
 
 static unsigned int munch_gmu_test_id(struct adreno_device *adreno_dev,
 		struct gmu_device *gmu, unsigned int native_id)
@@ -34,7 +78,7 @@ static unsigned int munch_gmu_test_id(struct adreno_device *adreno_dev,
 	/* The GMU stores the patch revision at bit 8 instead of bit 0. */
 	static const unsigned int expected[] = {
 		0, 150000000, 205000000, 330000000, 400000000,
-		510000000, 587000000, 683000000,
+		510000000, 587000000, 700000000,
 	};
 	unsigned int id = native_id;
 	bool match = gmu->num_gpupwrlevels == ARRAY_SIZE(expected);

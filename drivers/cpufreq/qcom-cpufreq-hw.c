@@ -1135,7 +1135,7 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 		     !munch_prime_pair(c, i, core_count, volt))) {
 			if (c->skip_data.low_temp_index == i)
 				c->skip_data.skip = false;
-			dev_warn(dev, "E404_PRIME: reject row=%u dt/pair/cooling\n", i);
+			pr_warn("E404_PRIME: reject row=%u dt/pair/cooling\n", i);
 			break;
 		}
 		pr_info("E404_LUT: cluster=%d index=%u kHz=%u uV=%u cores=%u dt=%s vc=%u\n",
@@ -1252,7 +1252,7 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 		lut_uv = (lut_uv & 0xfff) * 1000;
 		if (c->table[max_index].frequency == MUNCH_PRIME_KHZ &&
 		    (!uv || uv != lut_uv)) {
-			dev_warn(dev, "E404_PRIME: missing or mismatched OPP\n");
+			pr_warn("E404_PRIME: missing or mismatched OPP\n");
 			if (cpu_dev && cpumask_test_cpu(7, &c->opp_cpus[max_index])) {
 				dev_pm_opp_remove(cpu_dev, MUNCH_PRIME_HZ);
 				cpumask_clear_cpu(7, &c->opp_cpus[max_index]);
@@ -1262,11 +1262,11 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 			startup_index = max_index - 1;
 			c->skip_data.skip = false;
 		}
-		dev_info(dev, "E404_PRIME: profile=overclocked target_Hz=%lu dt=%d top_kHz=%u opp_uV=%lu skip=%d\n",
+		pr_info("E404_PRIME: profile=overclocked target_Hz=%lu dt=%d top_kHz=%u opp_uV=%lu skip=%d\n",
 			 MUNCH_PRIME_HZ, listed, c->table[max_index].frequency,
 			 uv, c->skip_data.skip);
 	} else if (domain_index == 2) {
-		dev_info(dev, "E404_PRIME: profile=effcpu top_kHz=%u\n",
+		pr_info("E404_PRIME: profile=effcpu top_kHz=%u\n",
 			 c->table[max_index].frequency);
 	}
 #endif

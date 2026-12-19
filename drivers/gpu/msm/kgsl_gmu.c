@@ -1366,6 +1366,9 @@ static int gmu_probe(struct kgsl_device *device, struct device_node *node)
 	tasklet_init(&hfi->tasklet, hfi_receiver, (unsigned long) gmu);
 	hfi->kgsldev = device;
 
+#if defined(CONFIG_BOARD_MUNCH) && defined(CONFIG_E404_ATTRIBUTES)
+	munch_gmu_prepare_700(device);
+#endif
 	gmu->num_gpupwrlevels = pwr->num_pwrlevels;
 
 	for (i = 0; i < gmu->num_gpupwrlevels; i++) {
@@ -1386,6 +1389,11 @@ static int gmu_probe(struct kgsl_device *device, struct device_node *node)
 
 	/* Populates RPMh configurations */
 	ret = gmu_rpmh_init(device, gmu, pwr);
+#if defined(CONFIG_BOARD_MUNCH) && defined(CONFIG_E404_ATTRIBUTES)
+	if (gmu->num_gpupwrlevels == 8)
+		pr_info("E404_GPU700: gmu_top_kHz=%u rpmh_rc=%d\n",
+			gmu->gpu_freqs[7] / 1000, ret);
+#endif
 	if (ret)
 		goto error;
 

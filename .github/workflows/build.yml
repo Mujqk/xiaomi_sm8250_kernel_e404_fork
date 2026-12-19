@@ -63,6 +63,7 @@ jobs:
         working-directory: kernel
         run: |
           set -euo pipefail
+          trap 'echo "::error::Kernel build/check failed at line $LINENO ($BASH_COMMAND)"' ERR
           export ARCH=arm64 SUBARCH=arm64
           opts=(O=out CC=clang LLVM=1 LLVM_IAS=1 CLANG_TRIPLE=aarch64-linux-gnu-
                 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-)
@@ -73,10 +74,14 @@ jobs:
           if grep -qx 'CONFIG_OPLUS_PORT=y' out/.config; then exit 1; fi
           make -j"$(nproc)" "${opts[@]}"
           for marker in E404_LUT: E404_PRIME: E404_PRIME_LUT_TEST: e404_lut_raw e404_measured e404_lut_test; do
-            grep -aFq "$marker" out/arch/arm64/boot/Image
+            echo "Checking Image for $marker"
+            LC_ALL=C grep -aFq -- "$marker" out/arch/arm64/boot/Image
           done
           test -s out/drivers/kernelsu/built-in.a
-          for file in Image dtb dtbo.img; do test -s "out/arch/arm64/boot/$file"; done
+          for file in Image dtb dtbo.img; do
+            echo "Checking $file"
+            test -s "out/arch/arm64/boot/$file"
+          done
 
       - name: Check out pinned installer
         uses: actions/checkout@v4

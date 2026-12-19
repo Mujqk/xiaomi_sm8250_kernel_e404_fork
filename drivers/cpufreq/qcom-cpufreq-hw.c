@@ -1138,9 +1138,10 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 			dev_warn(dev, "E404_PRIME: reject row=%u dt/pair/cooling\n", i);
 			break;
 		}
-		pr_info("E404_LUT: cluster=%d index=%u kHz=%u uV=%u cores=%u dt=%s\n",
+		pr_info("E404_LUT: cluster=%d index=%u kHz=%u uV=%u cores=%u dt=%s vc=%u\n",
 			 domain_index, i, cur_freq, volt, core_count,
-			 of_find_freq(of_table, of_len, cur_freq) ? "pass" : "filtered");
+			 of_find_freq(of_table, of_len, cur_freq) ? "pass" : "filtered",
+			 vc >> 16);
 #endif
 		if (!of_find_freq(of_table, of_len, c->table[i].frequency)) {
 			c->table[i].frequency = CPUFREQ_ENTRY_INVALID;

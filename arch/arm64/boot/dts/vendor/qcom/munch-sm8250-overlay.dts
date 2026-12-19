@@ -13,3 +13,30 @@
 	compatible = "qcom,kona-mtp", "qcom,kona", "qcom,mtp";
 	qcom,board-id = <50 0>;
 };
+
+/* The overlay replaces the full list. EPSS still supplies the actual OPPs. */
+&cpufreq_hw {
+	qcom,cpufreq-table-2 =
+			< 844800>,
+			< 960000>,
+			<1075200>,
+			<1190400>,
+			<1305600>,
+			<1401600>,
+			<1516800>,
+			<1632000>,
+			<1747200>,
+			<1862400>,
+			<1977600>,
+			<2073600>,
+			<2169600>,
+			<2265600>,
+			<2361600>,
+			<2457600>,
+			<2553600>,
+			<2649600>,
+			<2745600>,
+			<2841600>,
+			<3187200>,
+			<3398400>;
+};

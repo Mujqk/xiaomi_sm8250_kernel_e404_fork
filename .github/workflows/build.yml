@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       kernel_branch:
-        description: "Use workflow from munch-prime-test1. Only the selected ref is built."
+        description: "Use workflow from munch-gmu-rev-test1. Only the selected ref is built."
         required: false
-        default: "munch-prime-test1"
+        default: "munch-gmu-rev-test1"
 
 permissions:
   contents: read
@@ -15,8 +15,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - name: Require the EPSS test branch
-        run: test "$GITHUB_REF" = refs/heads/munch-prime-test1
+      - name: Require the GMU test branch
+        run: test "$GITHUB_REF" = refs/heads/munch-gmu-rev-test1
 
       - uses: actions/checkout@v4
         with:
@@ -68,12 +68,12 @@ jobs:
           opts=(O=out CC=clang LLVM=1 LLVM_IAS=1 CLANG_TRIPLE=aarch64-linux-gnu-
                 CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-)
           make "${opts[@]}" vendor/munch_defconfig
-          for sym in BOARD_MUNCH ARM_QCOM_CPUFREQ_HW E404_ATTRIBUTES CPU_THERMAL THERMAL_OF PRINTK KSU; do
+          for sym in BOARD_MUNCH ARM_QCOM_CPUFREQ_HW E404_ATTRIBUTES CPU_THERMAL THERMAL_OF PRINTK QCOM_KGSL KSU; do
             grep -qx "CONFIG_${sym}=y" out/.config
           done
           if grep -qx 'CONFIG_OPLUS_PORT=y' out/.config; then exit 1; fi
           make -j"$(nproc)" "${opts[@]}"
-          for marker in E404_LUT: E404_PRIME: E404_PRIME_LUT_TEST: e404_lut_raw e404_measured e404_lut_test; do
+          for marker in E404_GMU_ID: e404_gmu_id= E404_LUT: E404_PRIME: E404_PRIME_LUT_TEST: e404_lut_raw e404_measured e404_lut_test; do
             echo "Checking Image for $marker"
             LC_ALL=C grep -aFq -- "$marker" out/arch/arm64/boot/Image
           done
@@ -109,7 +109,7 @@ jobs:
           guard = """
           case "$(getprop ro.product.device)" in
             munch|munchin) ;;
-            *) abort "MUNCH Prime Test 1: device mismatch or unknown device" ;;
+            *) abort "MUNCH GMU ID Test 1: device mismatch or unknown device" ;;
           esac
           """
           menu = 'select_option "DTB CPU Frequency" "EFFCPU" "Default"'
@@ -117,11 +117,58 @@ jobs:
           assert text.count(menu) == text.count(auto) == 1
           text = text.replace(menu, menu.replace('Default', 'overclocked'))
           text = text.replace(auto, 'CPU profile overclocked (3398.4 MHz only if supported by EPSS)')
+          # Explicitly reset this argument on every install, including Auto.
+          manual = '  dtb_sel="$SELECT_RESULT"'
+          cmd = 'patch_cmdline "e404_args" "e404_args=$rom,$dtbo,$dtb,$batt"'
+          assert text.count(manual) == text.count(cmd) == 1
+          prompt = '''  if [ "$dtb_sel" = overclocked ]; then
+            ui_print "Experimental GMU ID may cause a boot loop. Keep boot and vendor_boot backups."
+            select_option "GPU revision at 683 MHz" "GMU-v1-test" "Native-v3"
+            if [ "$SELECT_RESULT" = GMU-v1-test ]; then
+              gmu_id=v1
+            fi
+          fi'''
+          text = text.replace(manual, manual + "\n" + prompt)
+          guard += '\ngmu_id=native\n'
+          text = text.replace(cmd, cmd + '\npatch_cmdline "e404_gmu_id" "e404_gmu_id=$gmu_id"\nui_print "GMU ID mode = $gmu_id"')
           p.write_text(text.replace("devicename=pipa\n", "devicename=munch\n")
                            .replace(anchor, anchor + "\n" + guard))
           PY
           bash -n anykernel.sh
-          zip -qr "../dist/E404-munch-overclocked-Test1-${GITHUB_SHA:0:10}.zip" META-INF tools MUNCH-Image MUNCH-dtb MUNCH-dtbo.img anykernel.sh
+          # Exercise only the configuration functions with mocked keys and no flash operations.
+          sed '/^# Install begins here/,$d' anykernel.sh > ../menu-test.sh
+          (
+            source ../menu-test.sh
+            ui_print() { :; }
+            sleep() { :; }
+            file_getprop() { :; }
+            select_option() {
+              case "$1" in
+                "ROM/DTBO Type") SELECT_RESULT="$2" ;;
+                "DTB CPU Frequency") SELECT_RESULT="$profile" ;;
+                "GPU revision at 683 MHz") SELECT_RESULT="$choice" ;;
+                *) return 1 ;;
+              esac
+            }
+            devicename=munch
+            oplus=0
+            for profile in EFFCPU overclocked; do
+              for choice in GMU-v1-test Native-v3; do
+                gmu_id=native
+                configure_manual
+                if [ "$profile:$choice" = overclocked:GMU-v1-test ]; then
+                  test "$gmu_id:$dtb" = v1:dtb_def
+                else
+                  test "$gmu_id" = native
+                fi
+              done
+            done
+            gmu_id=native
+            ZIPFILE=kernel.zip
+            configure_auto
+            test "$gmu_id:$dtb" = native:dtb_def
+          )
+          zip -qr "../dist/E404-munch-GMU-ID-683-Test1-${GITHUB_SHA:0:10}.zip" META-INF tools MUNCH-Image MUNCH-dtb MUNCH-dtbo.img anykernel.sh
           cd ../dist
           unzip -tq ./*.zip
           sha256sum ./*.zip > SHA256SUMS
@@ -129,6 +176,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: E404-munch-overclocked-Test1
+          name: E404-munch-GMU-ID-683-Test1
           path: dist/
           if-no-files-found: error

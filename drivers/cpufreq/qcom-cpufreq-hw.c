@@ -3,6 +3,13 @@
  * Copyright (c) 2018-2020, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/capability.h>
+#if defined(CONFIG_BOARD_MUNCH) && defined(CONFIG_E404_ATTRIBUTES)
+#include <linux/e404_attributes.h>
+#define MUNCH_EFFCPU (early_effcpu == 1)
+#else
+#define MUNCH_EFFCPU false
+#endif
 #include <linux/cpufreq.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
@@ -81,6 +88,9 @@ struct cpufreq_qcom {
 #ifdef CONFIG_BOARD_MUNCH
 	u32 ab_seq;
 	u32 gold_stage;
+	bool prime_domain;
+	bool prime_notify;
+	bool prime_tested;
 	char ab_report[192];
 #endif
 	struct cpufreq_frequency_table *table;
@@ -344,7 +354,11 @@ qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 	} else {
 		local_irq_save(flags);
 #ifdef CONFIG_BOARD_MUNCH
-		if (cpumask_first(&c->related_cpus) == 4) {
+		if (c->prime_domain) {
+			spin_lock(&c->skip_data.lock);
+			writel_relaxed(index, c->reg_bases[REG_PERF_STATE]);
+			spin_unlock(&c->skip_data.lock);
+		} else if (cpumask_first(&c->related_cpus) == 4) {
 			spin_lock(&c->skip_data.lock);
 			c->ab_seq++;
 			writel(index, c->reg_bases[REG_PERF_STATE]);
@@ -596,11 +610,11 @@ static u32 gold_sample(struct cpufreq_qcom *c)
 	return khz <= 4000000 ? khz : 0;
 }
 
-static ssize_t show_gold_test(struct cpufreq_policy *policy, char *buf)
+static ssize_t show_lut_test(struct cpufreq_policy *policy, char *buf)
 {
 	struct cpufreq_qcom *c = policy->driver_data;
 
-	if (!c || policy->cpu != 4)
+	if (!c || (policy->cpu != 4 && policy->cpu != 7))
 		return -ENODEV;
 	return scnprintf(buf, PAGE_SIZE, "%s\n", c->ab_report[0] ?
 			 c->ab_report : "idle");
@@ -716,8 +730,144 @@ skip:
 		  "skipped idx=%u max_kHz=%u", idx, policy->max);
 	return count;
 }
+
+/*
+ * One manual readback test on an inactive row. Never vote for the marker.
+ * An external abort or SError may prevent restoration. No VOLT writes.
+ */
+#define PRIME20_STOCK 0x400300a6U
+#define PRIME20_MARK  (PRIME20_STOCK & ~2U) /* L=164, one bit lower */
+#define PRIME20_LOG   "E404_PRIME_LUT_TEST: cpu=7 domain=2 row=20 "
+
+static ssize_t store_prime_test(struct cpufreq_policy *policy,
+				const char *buf, size_t count)
+{
+	struct cpufreq_qcom *c = policy->driver_data;
+	void __iomem *freq, *volt, *row, *reg, *state;
+	unsigned long flags;
+	u32 before, after, ratio, orig, echo, last, restored;
+	const char *result = "busy";
+	bool intact, stable;
+	ssize_t ret = -EBUSY;
+
+	if (!sysfs_streq(buf, "probe20"))
+		return -EINVAL;
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+	if (!c || policy->cpu != 7 || !c->prime_domain)
+		return -ENODEV;
+	if (c->prime_tested) {
+		pr_info(PRIME20_LOG "already attempted, keeping original report\n");
+		return -EALREADY;
+	}
+	if (!READ_ONCE(c->prime_notify) || !c->irq_dev ||
+	    IS_ERR_OR_NULL(c->cdev) || !c->table ||
+	    cpumask_weight(&c->related_cpus) != 1 ||
+	    !cpumask_test_cpu(7, &c->related_cpus) ||
+	    lut_row_size != sizeof(u32) || lut_max_entries != 40 ||
+	    c->lut_max_entries != 21 || c->xo_rate != 19200000 ||
+	    c->max_cores != 4 || c->max_freq != 3187200 ||
+	    c->table[19].frequency != 2841600 ||
+	    c->table[20].frequency != 3187200 ||
+	    c->table[21].frequency != CPUFREQ_TABLE_END ||
+	    !c->skip_data.skip || c->skip_data.high_temp_index != 20 ||
+	    c->skip_data.low_temp_index != 21) {
+		result = "layout_or_cooling";
+		ret = -ENODEV;
+		goto skipped;
+	}
+
+	freq = c->reg_bases[REG_FREQ_LUT_TABLE];
+	volt = c->reg_bases[REG_VOLT_LUT_TABLE];
+	row = freq + 20 * sizeof(u32);
+	reg = c->reg_bases[REG_PERF_STATE];
+	state = c->reg_bases[REG_DOMAIN_STATE];
+
+	if (!mutex_trylock(&c->dcvsh_lock))
+		goto skipped;
+	spin_lock_irqsave(&c->skip_data.lock, flags);
+	if (!READ_ONCE(c->prime_notify) || c->skip_data.final_index != 21 ||
+	    c->lmh_state != LMH_ARMED ||
+	    READ_ONCE(c->dcvsh_freq_limit) < 3187200 ||
+	    policy->max != 3187200)
+		goto unlock_skip;
+
+	orig = readl(row);
+	if (orig != PRIME20_STOCK || readl(freq + 19 * 4) != 0x40040094 ||
+	    readl(freq + 21 * 4) != 0x400400a6 ||
+	    readl(volt + 20 * 4) != 0x00140438 ||
+	    readl(volt + 21 * 4) != 0x00150438) {
+		result = "stock_mismatch";
+		ret = -ENODEV;
+		goto unlock_skip;
+	}
+
+	before = readl(reg);
+	ratio = readl(state) & 0xff;
+	if (before >= 20 || !ratio || ratio > 148 ||
+	    c->table[before].frequency != ratio * 19200U ||
+	    readl(reg) != before ||
+	    (readl(c->reg_bases[REG_INTR_STATUS]) & GT_IRQ_STATUS))
+		goto unlock_skip;
+
+	/* No branches, delays, logging or early returns before restoration. */
+	c->prime_tested = true;
+	writel(PRIME20_MARK, row);
+	echo = readl(row);
+	last = readl(row);
+	writel(orig, row);
+	restored = readl(row);
+	after = readl(reg);
+	intact = restored == orig && readl(freq + 21 * 4) == 0x400400a6 &&
+		readl(volt + 20 * 4) == 0x00140438 &&
+		readl(volt + 21 * 4) == 0x00150438;
+	stable = after == before && (readl(state) & 0xff) == ratio &&
+		 !(readl(c->reg_bases[REG_INTR_STATUS]) & GT_IRQ_STATUS);
+	spin_unlock_irqrestore(&c->skip_data.lock, flags);
+	mutex_unlock(&c->dcvsh_lock);
+
+	if (!intact)
+		result = "restore_failed";
+	else if (!stable)
+		result = "state_changed";
+	else if (echo == PRIME20_MARK && last == PRIME20_MARK)
+		result = "marker_seen";
+	else if (echo == orig && last == orig)
+		result = "unchanged";
+	else
+		result = "inconclusive";
+
+	scnprintf(c->ab_report, sizeof(c->ab_report),
+		  "result=%s orig=%08x test=%08x echo=%08x last=%08x "
+		  "restored=%08x before=%u after=%u",
+		  result, orig, PRIME20_MARK, echo, last, restored, before, after);
+	if (!intact) {
+		pr_crit(PRIME20_LOG "%s\n", c->ab_report);
+		return -EIO;
+	}
+	pr_info(PRIME20_LOG "%s\n", c->ab_report);
+	return count;
+
+unlock_skip:
+	spin_unlock_irqrestore(&c->skip_data.lock, flags);
+	mutex_unlock(&c->dcvsh_lock);
+skipped:
+	scnprintf(c->ab_report, sizeof(c->ab_report),
+		  "result=skipped reason=%s", result);
+	pr_info(PRIME20_LOG "%s\n", c->ab_report);
+	return ret;
+}
+
+static ssize_t store_lut_test(struct cpufreq_policy *policy,
+			      const char *buf, size_t count)
+{
+	if (policy->cpu == 7)
+		return store_prime_test(policy, buf, count);
+	return store_gold_test(policy, buf, count);
+}
+
 static struct freq_attr e404_lut_test =
-	__ATTR(e404_lut_test, 0600, show_gold_test, store_gold_test);
+	__ATTR(e404_lut_test, 0600, show_lut_test, store_lut_test);
 #endif
 
 static struct freq_attr *qcom_cpufreq_hw_attr[] = {
@@ -859,6 +1009,40 @@ static bool of_find_freq(u32 *of_table, int of_len, long frequency)
 	return false;
 }
 
+#ifdef CONFIG_BOARD_MUNCH
+#define MUNCH_PRIME_KHZ 3398400U
+#define MUNCH_PRIME_HZ  (MUNCH_PRIME_KHZ * HZ_PER_KHZ)
+
+/* CPU7 notify needs two alternate rows at the same top frequency. */
+static bool munch_prime_pair(struct cpufreq_qcom *c, unsigned int i,
+			     u32 cores, u32 uv)
+{
+	u32 next, next_uv, j;
+
+	if (!i || i + 1 >= lut_max_entries || lut_row_size != sizeof(u32) ||
+	    c->max_cores != 4 || cores != 3 || !uv || c->skip_data.skip ||
+	    c->xo_rate != 19200000 || c->dcvsh_irq <= 0 ||
+	    cpumask_weight(&c->related_cpus) != 1 ||
+	    !cpumask_test_cpu(7, &c->related_cpus) ||
+	    c->table[i - 1].frequency != 3187200 ||
+	    !IS_ENABLED(CONFIG_CPU_THERMAL) || !IS_ENABLED(CONFIG_THERMAL_OF))
+		return false;
+
+	for (j = 0; j < i; j++)
+		if (c->table[j].frequency == CPUFREQ_ENTRY_INVALID ||
+		    (j && c->table[j].frequency <= c->table[j - 1].frequency))
+			return false;
+
+	next = readl_relaxed(c->reg_bases[REG_FREQ_LUT_TABLE] +
+			     (i + 1) * lut_row_size);
+	next_uv = readl_relaxed(c->reg_bases[REG_VOLT_LUT_TABLE] +
+				(i + 1) * lut_row_size);
+	return (next >> 30) && FIELD_GET(GENMASK(19, 16), next) == 4 &&
+	       (next & 0xff) * c->xo_rate == MUNCH_PRIME_HZ &&
+	       (next_uv & 0xfff) * 1000 == uv;
+}
+#endif
+
 static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 				    struct cpufreq_qcom *c,
 				    int domain_index)
@@ -871,7 +1055,7 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 	unsigned long cpu;
 	int ret, of_len = 0, max_index = -1, startup_index = -1;
 	u32 *of_table = NULL;
-	char tbl_name[] = "qcom,cpufreq-table-##";
+	char tbl_name[32];
 	bool invalidate_freq;
 
 	c->table = devm_kcalloc(dev, lut_max_entries + 1,
@@ -884,7 +1068,8 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 	if (!c->opp_cpus)
 		return -ENOMEM;
 
-	snprintf(tbl_name, sizeof(tbl_name), "qcom,cpufreq-table-%d",
+	snprintf(tbl_name, sizeof(tbl_name), MUNCH_EFFCPU ?
+		 "qcom,effcpufreq-table-%d" : "qcom,cpufreq-table-%d",
 		 domain_index);
 	if (of_find_property(dev->of_node, tbl_name, &of_len) && of_len > 0) {
 		of_len /= sizeof(*of_table);
@@ -907,6 +1092,7 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 	base_volt = c->reg_bases[REG_VOLT_LUT_TABLE];
 
 	prev_cc = 0;
+	prev_freq = CPUFREQ_ENTRY_INVALID;
 
 	for (i = 0; i < lut_max_entries; i++) {
 		data = readl_relaxed(base_freq + i * lut_row_size);
@@ -941,6 +1127,17 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 			i, c->table[i].frequency, core_count);
 
 #ifdef CONFIG_BOARD_MUNCH
+		/* A DT entry alone cannot create a hardware operating point. */
+		if (domain_index == 2 && cur_freq == MUNCH_PRIME_KHZ &&
+		    (!i || c->table[i - 1].frequency != cur_freq) &&
+		    (MUNCH_EFFCPU || !of_table ||
+		     !of_find_freq(of_table, of_len, cur_freq) ||
+		     !munch_prime_pair(c, i, core_count, volt))) {
+			if (c->skip_data.low_temp_index == i)
+				c->skip_data.skip = false;
+			dev_warn(dev, "E404_PRIME: reject row=%u dt/pair/cooling\n", i);
+			break;
+		}
 		pr_info("E404_LUT: cluster=%d index=%u kHz=%u uV=%u cores=%u dt=%s\n",
 			 domain_index, i, cur_freq, volt, core_count,
 			 of_find_freq(of_table, of_len, cur_freq) ? "pass" : "filtered");
@@ -1033,6 +1230,45 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 
 	if (max_index < 0)
 		return -EINVAL;
+#ifdef CONFIG_BOARD_MUNCH
+	if (domain_index == 2 && !MUNCH_EFFCPU) {
+		struct dev_pm_opp *opp;
+		unsigned long uv = 0;
+		u32 lut_uv;
+		bool listed = of_table &&
+			of_find_freq(of_table, of_len, MUNCH_PRIME_KHZ);
+
+		cpu_dev = get_cpu_device(7);
+		if (cpu_dev) {
+			opp = dev_pm_opp_find_freq_exact(cpu_dev, MUNCH_PRIME_HZ,
+							 true);
+			if (!IS_ERR(opp)) {
+				uv = dev_pm_opp_get_voltage(opp);
+				dev_pm_opp_put(opp);
+			}
+		}
+		lut_uv = readl_relaxed(base_volt + max_index * lut_row_size);
+		lut_uv = (lut_uv & 0xfff) * 1000;
+		if (c->table[max_index].frequency == MUNCH_PRIME_KHZ &&
+		    (!uv || uv != lut_uv)) {
+			dev_warn(dev, "E404_PRIME: missing or mismatched OPP\n");
+			if (cpu_dev && cpumask_test_cpu(7, &c->opp_cpus[max_index])) {
+				dev_pm_opp_remove(cpu_dev, MUNCH_PRIME_HZ);
+				cpumask_clear_cpu(7, &c->opp_cpus[max_index]);
+			}
+			i = max_index;
+			max_index = startup_index;
+			startup_index = max_index - 1;
+			c->skip_data.skip = false;
+		}
+		dev_info(dev, "E404_PRIME: profile=overclocked target_Hz=%lu dt=%d top_kHz=%u opp_uV=%lu skip=%d\n",
+			 MUNCH_PRIME_HZ, listed, c->table[max_index].frequency,
+			 uv, c->skip_data.skip);
+	} else if (domain_index == 2) {
+		dev_info(dev, "E404_PRIME: profile=effcpu top_kHz=%u\n",
+			 c->table[max_index].frequency);
+	}
+#endif
 	if (startup_index < 0)
 		startup_index = max_index;
 
@@ -1151,6 +1387,12 @@ static int qcom_cpu_resources_init(struct platform_device *pdev,
 	base = devm_ioremap_resource(dev, res);
 	if (IS_ERR(base))
 		return PTR_ERR(base);
+
+#ifdef CONFIG_BOARD_MUNCH
+	c->prime_domain = !MUNCH_EFFCPU && index == 2 && res->start == 0x18593000 &&
+		resource_size(res) == 0x1000 &&
+		offsets == cpufreq_qcom_epss_std_offsets;
+#endif
 
 	for (i = REG_ENABLE; i < REG_ARRAY_SIZE; i++)
 		c->reg_bases[i] = base + offsets[i];
@@ -1383,6 +1625,10 @@ static int cpufreq_hw_register_cooling_device(struct platform_device *pdev)
 						c->skip_data.high_temp_index;
 					break;
 				}
+#ifdef CONFIG_BOARD_MUNCH
+				if (cpu == 7 && c->prime_domain)
+					WRITE_ONCE(c->prime_notify, true);
+#endif
 				cpu_cdev->next = platform_get_drvdata(pdev);
 				platform_set_drvdata(pdev, cpu_cdev);
 				pr_info("CPUFREQ-HW cooling device %d %s\n",
@@ -1444,6 +1690,18 @@ static int qcom_cpufreq_hw_driver_remove(struct platform_device *pdev)
 
 	/* The thermal index callbacks need a live CPUFreq policy. */
 	while (cooling) {
+#ifdef CONFIG_BOARD_MUNCH
+		if (cooling->cpu_id == 7) {
+			struct cpufreq_qcom *c = qcom_freq_domain_map[7];
+			unsigned long flags;
+
+			if (c) {
+				spin_lock_irqsave(&c->skip_data.lock, flags);
+				WRITE_ONCE(c->prime_notify, false);
+				spin_unlock_irqrestore(&c->skip_data.lock, flags);
+			}
+		}
+#endif
 		thermal_cooling_device_unregister(cooling->cdev);
 		cooling = cooling->next;
 	}
